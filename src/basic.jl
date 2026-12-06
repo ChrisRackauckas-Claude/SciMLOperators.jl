@@ -970,7 +970,8 @@ applied first.
 
 In-place calls update coefficients once before multiplication when the tree
 consists of matrix, identity, and null operators combined through sums,
-compositions, and scaling by a single `ScalarOperator` per scaling node.
+compositions, and scaling by a single `ScalarOperator` per scaling node, and
+at most one matrix or scalar in the tree has an update function.
 Other compositions forward updates to their components and invoke the
 component callables in product order. Call `cache_operator` before repeated
 in-place application when intermediate storage is required.
@@ -1330,11 +1331,22 @@ _has_separable_composed_update(L::ScaledOperator) =
 _has_separable_composed_update(L::Union{AddedOperator, ComposedOperator}) =
     all(_has_separable_composed_update, L.ops)
 
+_active_update_count(::Union{IdentityOperator, NullOperator}) = 0
+_active_update_count(L::MatrixOperator) = Int(!isconstant(L))
+_active_update_count(L::ScaledOperator) =
+    Int(!isconstant(L.λ)) + _active_update_count(L.L)
+_active_update_count(L::Union{AddedOperator, ComposedOperator}) =
+    sum(_active_update_count, L.ops)
+
+# Two update callbacks may share coefficient storage, so each must run right before its factor.
+_has_single_composed_update(L) =
+    _has_separable_composed_update(L) && _active_update_count(L) <= 1
+
 # In-place: w is destination, v is action vector, u is update vector
 function (L::ComposedOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t; kwargs...
     )
-    if _has_separable_composed_update(L)
+    if _has_single_composed_update(L)
         _update_cached_composition!(L, u, p, t; kwargs...)
         return _apply_current!(L, w, v, u, p, t; kwargs...)
     end
@@ -1389,7 +1401,7 @@ end
 function (L::ComposedOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t, α, β; kwargs...
     )
-    if _has_separable_composed_update(L)
+    if _has_single_composed_update(L)
         _update_cached_composition!(L, u, p, t; kwargs...)
         return _apply_current!(L, w, v, u, p, t, α, β; kwargs...)
     end

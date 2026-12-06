@@ -877,10 +877,45 @@ end
     end
 end
 
+@testset "ComposedOperator multiple coefficient updates" begin
+    v = [1.0, 2.0]
+    function check(L, expected, args; p = nothing, t = 2.0)
+        w = [4.0, 8.0]
+        @test L(w, v, v, p, t, args...) === w
+        @test w == (isempty(args) ? expected : 0.5 .* expected .+ 0.25 .* [4.0, 8.0])
+    end
+    function shared_pair()
+        M = Diagonal(ones(2))
+        A = MatrixOperator(M; update_func! = (M, u, p, t) -> fill!(M.diag, t))
+        B = MatrixOperator(M; update_func! = (M, u, p, t) -> fill!(M.diag, 2t))
+        return A, B
+    end
+
+    @testset "$(isempty(args) ? "4-arg" : "6-arg")" for args in ((), (0.5, 0.25))
+        A, B = shared_pair()
+        check(cache_operator(A * B, v), 8.0 .* v, args)
+
+        A, B = shared_pair()
+        C = MatrixOperator(Diagonal([3.0, 5.0]))
+        check(cache_operator((A + B) * C, v), [18.0, 60.0], args)
+
+        p = (diag = ones(2),)
+        A = MatrixOperator(Diagonal(ones(2)); update_func! = (M, u, p, t) -> (M.diag .= p.diag .+ 1))
+        B = MatrixOperator(
+            Diagonal(ones(2)); update_func! = (M, u, p, t) -> (M.diag .= fill!(p.diag, t))
+        )
+        L = cache_operator(A * B, v)
+        for t in (2.0, 3.0)
+            check(L, (t + 1) * t .* v, args; p, t)
+        end
+    end
+end
+
 @testset "ComposedOperator single update keeps callable kernels" begin
-    @testset "row destination $name" for (name, scalar) in (
-                ("plain", nothing),
-                ("scaled", ScalarOperator(0.0; update_func = (a, u, p, t) -> t)),
+    @testset "row destination $name" for (name, scalar, coefficient) in (
+                ("plain", nothing, 1.0),
+                ("constant scaled", ScalarOperator(3.0), 3.0),
+                ("updated scaled", ScalarOperator(0.0; update_func = (a, u, p, t) -> t), 2.0),
             ), args in ((), (0.5, 0.25))
         A = [1.0 2.0]
         B = reshape([3.0, 4.0], 2, 1)
@@ -890,7 +925,6 @@ end
         left = MatrixOperator(copy(A); update_func! = (M, u, p, t) -> (update_count[] += 1; nothing))
         isnothing(scalar) || (left = scalar * left)
         L = cache_operator(left * MatrixOperator(B), v)
-        coefficient = isnothing(scalar) ? 1.0 : t
         expected = vec(coefficient * (A * B * v))
         isempty(args) || (expected = 0.5 * expected .+ 0.25 * 4.0)
         for buffer in (fill(4.0, 3), view(fill(4.0, 4), 1:3))
@@ -898,7 +932,9 @@ end
             update_count[] = 0
             @test L(w, v, v, nothing, t, args...) === w
             @test buffer == expected
-            @test update_count[] == 1
+            if isnothing(scalar) || isconstant(scalar)
+                @test update_count[] == 1
+            end
         end
     end
 
