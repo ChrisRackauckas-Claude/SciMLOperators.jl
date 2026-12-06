@@ -581,6 +581,10 @@ end
 
 @inline function _apply_scaled!(apply!::F, L::ScaledOperator, w, v, u, p, t; kwargs...) where {F}
     update_coefficients!(L.λ, u, p, t; kwargs...)
+    return _apply_scaled_current!(apply!, L, w, v, u, p, t; kwargs...)
+end
+
+@inline function _apply_scaled_current!(apply!::F, L::ScaledOperator, w, v, u, p, t; kwargs...) where {F}
     a = convert(Number, L.λ)
     return apply!(L.L, w, v, u, p, t, a, false; kwargs...)
 end
@@ -594,12 +598,25 @@ end
 
 @inline function _apply_scaled!(apply!::F, L::ScaledOperator, w, v, u, p, t, α, β; kwargs...) where {F}
     update_coefficients!(L.λ, u, p, t; kwargs...)
+    return _apply_scaled_current!(apply!, L, w, v, u, p, t, α, β; kwargs...)
+end
+
+@inline function _apply_scaled_current!(apply!::F, L::ScaledOperator, w, v, u, p, t, α, β; kwargs...) where {F}
     a = convert(Number, L.λ * α)
     return apply!(L.L, w, v, u, p, t, a, β; kwargs...)
 end
 
 @inline _apply_composed_fallback!(L::ScaledOperator, args...; kwargs...) =
     _apply_scaled!(_apply_composed_fallback!, L, args...; kwargs...)
+
+# Applies an operator whose coefficients are already current, using the same kernels as its
+# in-place callable. Only the operator types accepted by `_has_separable_composed_update` reach it.
+@inline _apply_current!(L, w, v, u, p, t, args...; kwargs...) =
+    L(w, v, u, p, t, args...; kwargs...)
+@inline _apply_current!(L::MatrixOperator, w, v, u, p, t, args...; kwargs...) =
+    mul!(w, L.A, v, args...)
+@inline _apply_current!(L::ScaledOperator, args...; kwargs...) =
+    _apply_scaled_current!(_apply_current!, L, args...; kwargs...)
 
 """
     AddedOperator(A, B, ...)
@@ -894,11 +911,11 @@ function (L::AddedOperator)(v::AbstractVecOrMat, u, p, t; kwargs...)
     return sum(op -> op(v, u, p, t; kwargs...), L.ops)
 end
 
-function _added_call_expr(L; scaled, fallback)
+function _added_call_expr(L; scaled, apply = nothing)
     N = length(L.parameters[2].parameters)
-    op_call(op, args...) = fallback ?
-        :(_apply_composed_fallback!($op, w, v, u, p, t, $(args...); kwargs...)) :
-        :($op(w, v, u, p, t, $(args...); kwargs...))
+    op_call(op, args...) = isnothing(apply) ?
+        :($op(w, v, u, p, t, $(args...); kwargs...)) :
+        :($apply($op, w, v, u, p, t, $(args...); kwargs...))
     first_args = scaled ? (:α, :β) : ()
     first_call = op_call(:(L.ops[1]), first_args...)
     α = scaled ? :α : true
@@ -914,22 +931,24 @@ end
 @generated function (L::AddedOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t; kwargs...
     )
-    return _added_call_expr(L; scaled = false, fallback = false)
+    return _added_call_expr(L; scaled = false)
 end
 
 # In-place with scaling: w = α*(L*v) + β*w
 @generated function (L::AddedOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t, α, β; kwargs...
     )
-    return _added_call_expr(L; scaled = true, fallback = false)
+    return _added_call_expr(L; scaled = true)
 end
 
-@generated function _apply_composed_fallback!(L::AddedOperator, w, v, u, p, t; kwargs...)
-    return _added_call_expr(L; scaled = false, fallback = true)
-end
+for apply in (:_apply_composed_fallback!, :_apply_current!)
+    @eval @generated function $apply(L::AddedOperator, w, v, u, p, t; kwargs...)
+        return _added_call_expr(L; scaled = false, apply = $(QuoteNode(apply)))
+    end
 
-@generated function _apply_composed_fallback!(L::AddedOperator, w, v, u, p, t, α, β; kwargs...)
-    return _added_call_expr(L; scaled = true, fallback = true)
+    @eval @generated function $apply(L::AddedOperator, w, v, u, p, t, α, β; kwargs...)
+        return _added_call_expr(L; scaled = true, apply = $(QuoteNode(apply)))
+    end
 end
 
 """
@@ -949,12 +968,12 @@ applied first.
 
 # Interface Rules
 
-Compositions of matrix, identity, and null operators, including sums and
-scalar multiples of these operators, update their coefficients once before
-in-place multiplication. Other compositions forward updates to their
-components and invoke the component callables in product order. Call
-`cache_operator` before repeated in-place application when intermediate
-storage is required.
+In-place calls update coefficients once before multiplication when the tree
+consists of matrix, identity, and null operators combined through sums,
+compositions, and scaling by a single `ScalarOperator` per scaling node.
+Other compositions forward updates to their components and invoke the
+component callables in product order. Call `cache_operator` before repeated
+in-place application when intermediate storage is required.
 The composition is linear, convertible, or supports a trait only when all
 components satisfy the corresponding contract.
 """
@@ -1317,7 +1336,7 @@ function (L::ComposedOperator)(
     )
     if _has_separable_composed_update(L)
         _update_cached_composition!(L, u, p, t; kwargs...)
-        return mul!(w, L, v)
+        return _apply_current!(L, w, v, u, p, t; kwargs...)
     end
 
     return _apply_composed_fallback!(L, w, v, u, p, t; kwargs...)
@@ -1329,7 +1348,7 @@ function _update_cached_composition!(L::ComposedOperator, u, p, t; kwargs...)
     return nothing
 end
 
-@generated function _apply_composed_fallback!(L::ComposedOperator, w, v, u, p, t; kwargs...)
+function _composed_call_expr(L, apply)
     N = length(L.parameters[2].parameters)  # Number of operators
 
     # Generate the operator call expressions in reverse order
@@ -1340,17 +1359,28 @@ end
     exprs = []
     for i in N:-1:1
         if i == N
-            push!(exprs, :(_apply_composed_fallback!(L.ops[$i], L.cache[$(N - 1)], v, u, p, t; kwargs...)))
+            push!(exprs, :($apply(L.ops[$i], L.cache[$(N - 1)], v, u, p, t; kwargs...)))
         elseif i == 1
-            push!(exprs, :(_apply_composed_fallback!(L.ops[$i], w, L.cache[1], u, p, t; kwargs...)))
+            push!(exprs, :($apply(L.ops[$i], w, L.cache[1], u, p, t; kwargs...)))
         else
-            push!(exprs, :(_apply_composed_fallback!(L.ops[$i], L.cache[$(i - 1)], L.cache[$i], u, p, t; kwargs...)))
+            push!(exprs, :($apply(L.ops[$i], L.cache[$(i - 1)], L.cache[$i], u, p, t; kwargs...)))
         end
     end
+    return exprs
+end
 
+@generated function _apply_composed_fallback!(L::ComposedOperator, w, v, u, p, t; kwargs...)
     return quote
         _update_cached_composition!(L, u, p, t; kwargs...)
-        $(exprs...)
+        $(_composed_call_expr(L, :_apply_composed_fallback!)...)
+        w
+    end
+end
+
+@generated function _apply_current!(L::ComposedOperator, w, v, u, p, t; kwargs...)
+    return quote
+        @assert iscached(L) "Cache needs to be set up for ComposedOperator. Call cache_operator(L, u) first."
+        $(_composed_call_expr(L, :_apply_current!)...)
         w
     end
 end
@@ -1361,18 +1391,26 @@ function (L::ComposedOperator)(
     )
     if _has_separable_composed_update(L)
         _update_cached_composition!(L, u, p, t; kwargs...)
-        return mul!(w, L, v, α, β)
+        return _apply_current!(L, w, v, u, p, t, α, β; kwargs...)
     end
     return _apply_composed_fallback!(L, w, v, u, p, t, α, β; kwargs...)
 end
 
 function _apply_composed_fallback!(L::ComposedOperator, w, v, u, p, t, α, β; kwargs...)
     _update_cached_composition!(L, u, p, t; kwargs...)
+    return _apply_composed_axpby!(_apply_composed_fallback!, L, w, v, u, p, t, α, β; kwargs...)
+end
 
+function _apply_current!(L::ComposedOperator, w, v, u, p, t, α, β; kwargs...)
+    @assert iscached(L) "Cache needs to be set up for ComposedOperator. Call cache_operator(L, u) first."
+    return _apply_composed_axpby!(_apply_current!, L, w, v, u, p, t, α, β; kwargs...)
+end
+
+function _apply_composed_axpby!(apply!::F, L::ComposedOperator, w, v, u, p, t, α, β; kwargs...) where {F}
     cache = L.cache[end]
     copy!(cache, w)
 
-    _apply_composed_fallback!(L, w, v, u, p, t; kwargs...)
+    apply!(L, w, v, u, p, t; kwargs...)
     lmul!(α, w)
     return axpy!(β, cache, w)
 end

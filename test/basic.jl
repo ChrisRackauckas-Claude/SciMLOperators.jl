@@ -877,6 +877,59 @@ end
     end
 end
 
+@testset "ComposedOperator single update keeps callable kernels" begin
+    @testset "row destination $name" for (name, scalar) in (
+                ("plain", nothing),
+                ("scaled", ScalarOperator(0.0; update_func = (a, u, p, t) -> t)),
+            ), args in ((), (0.5, 0.25))
+        A = [1.0 2.0]
+        B = reshape([3.0, 4.0], 2, 1)
+        v = reshape([1.0, 2.0, 3.0], 1, 3)
+        t = 2.0
+        update_count = Ref(0)
+        left = MatrixOperator(copy(A); update_func! = (M, u, p, t) -> (update_count[] += 1; nothing))
+        isnothing(scalar) || (left = scalar * left)
+        L = cache_operator(left * MatrixOperator(B), v)
+        coefficient = isnothing(scalar) ? 1.0 : t
+        expected = vec(coefficient * (A * B * v))
+        isempty(args) || (expected = 0.5 * expected .+ 0.25 * 4.0)
+        for buffer in (fill(4.0, 3), view(fill(4.0, 4), 1:3))
+            w = transpose(buffer)
+            update_count[] = 0
+            @test L(w, v, v, nothing, t, args...) === w
+            @test buffer == expected
+            @test update_count[] == 1
+        end
+    end
+
+    @testset "zero scaling $(isempty(args) ? "4-arg" : "6-arg")" for args in ((), (0.5, 0.25))
+        A = [1.0 2.0; 3.0 4.0]
+        v = [NaN 1.0; 2.0 3.0]
+        λ = ScalarOperator(1.0; update_func = (a, u, p, t) -> 0.0)
+        M = MatrixOperator(A)
+        L = cache_operator((λ * (M * M)) * M, v)
+        w = fill(4.0, 2, 2)
+        expected = 0.0 .* (A * (A * (A * v)))
+        isempty(args) || (expected = 0.5 .* expected .+ 0.25 .* w)
+        @test L(w, v, v, nothing, 1.0, args...) === w
+        @test isequal(w, expected)
+    end
+
+    @testset "transposed matrix destination" begin
+        rng = MersenneTwister(1)
+        A1, A2, B = (randn(rng, N, N) for _ in 1:3)
+        v = randn(rng, N, K)
+        L = cache_operator((MatrixOperator(A1) + MatrixOperator(A2)) * MatrixOperator(B), v)
+        w = transpose(zeros(K, N))
+        @test L(w, v, v, nothing, 0.0) === w
+        Bv = B * v
+        expected = transpose(zeros(K, N))
+        mul!(expected, A1, Bv)
+        mul!(expected, A2, Bv, true, true)
+        @test w == expected
+    end
+end
+
 @testset "update_coefficients type stability" begin
     u = rand(N)
     p = nothing
