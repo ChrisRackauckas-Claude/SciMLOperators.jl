@@ -6,12 +6,32 @@ using SciMLOperators: IdentityOperator,
     ComposedOperator,
     cache_operator
 
-function apply_op!(H, w, v, u, p, t)
-    H(w, v, u, p, t)
+function apply_op!(H, w, v, u, p, t, args::Vararg{Any, N}) where {N}
+    H(w, v, u, p, t, args...)
     return nothing
 end
 
 test_apply_noalloc(H, w, v, u, p, t) = @test (@allocations apply_op!(H, w, v, u, p, t)) == 0
+
+struct AllocTestDiagonal <: SciMLOperators.AbstractSciMLOperator{Float64}
+    diagonal::Diagonal{Float64, Vector{Float64}}
+end
+
+Base.size(L::AllocTestDiagonal) = size(L.diagonal)
+LinearAlgebra.mul!(w::AbstractVecOrMat, L::AllocTestDiagonal, v::AbstractVecOrMat, args...) =
+    mul!(w, L.diagonal, v, args...)
+function SciMLOperators.update_coefficients!(L::AllocTestDiagonal, u, p, t; kwargs...)
+    fill!(L.diagonal.diag, t)
+    return nothing
+end
+
+function test_custom_composition(L, w, v, args::Vararg{Any, N}) where {N}
+    apply_op!(L, w, v, v, nothing, 2.0, args...)
+    copyto!(w, v)
+    @test (@allocated apply_op!(L, w, v, v, nothing, 2.0, args...)) == 0
+    @test w == (isempty(args) ? 8v : 4.25v)
+    return nothing
+end
 
 @testset "Allocations Check" begin
     Random.seed!(0)
@@ -120,6 +140,14 @@ test_apply_noalloc(H, w, v, u, p, t) = @test (@allocations apply_op!(H, w, v, u,
 
         allocs_call_mat = @allocations L_mat(W, V, u, p, t)
         @test allocs_call_mat <= 1
+    end
+
+    @testset "Cached custom composition" begin
+        v = collect(1.0:8.0)
+        A, B, C = ntuple(_ -> AllocTestDiagonal(Diagonal(ones(8))), 3)
+        L = cache_operator(A * B * C, v)
+        test_custom_composition(L, copy(v), v)
+        test_custom_composition(L, copy(v), v, 0.5, 0.25)
     end
 
     # Test accepted_kwargs allocations (PR #313)

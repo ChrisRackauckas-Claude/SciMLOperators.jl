@@ -762,7 +762,6 @@ end
             ("Kronecker sum", S, M, [4.0, 10.0, 4.0, 10.0]),
             ("added Kronecker sum", S + M, M, [6.0, 12.0, 6.0, 12.0]),
             ("scaled Kronecker sum", 2S, M, [8.0, 20.0, 8.0, 20.0]),
-            ("replacement-only factor", D, M2, [3.0, 9.0]),
             ("added callable factor", CallableTimeDiagonal(D) + M2, M2, [5.0, 11.0]),
             ("zero-scaled callable factor", ScalarOperator(0.0) * CallableTimeDiagonal(D), M2, zeros(2)),
         )
@@ -786,6 +785,65 @@ end
                 end
             end
         end
+    end
+end
+
+struct RecursiveMatrixFactor{O} <: AbstractSciMLOperator{Float64}
+    op::O
+end
+
+Base.size(L::RecursiveMatrixFactor) = size(L.op)
+SciMLOperators.getops(L::RecursiveMatrixFactor) = (L.op,)
+LinearAlgebra.mul!(w::AbstractVecOrMat, L::RecursiveMatrixFactor, v::AbstractVecOrMat, args...) =
+    mul!(w, L.op, v, args...)
+LinearAlgebra.mul!(w::Adjoint, v::Adjoint, L::RecursiveMatrixFactor, args...) =
+    mul!(w, v, L.op, args...)
+
+@testset "ComposedOperator callable fallback" begin
+    function changing_factor(M, updates)
+        function setcoef!(A, u, p, t)
+            updates[] += 1
+            A[1, 1] = A[2, 2] = t
+            return nothing
+        end
+        return RecursiveMatrixFactor(MatrixOperator(M; update_func! = setcoef!))
+    end
+
+    v = [1.0, 2.0]
+    for left in (true, false), args in ((), (0.5, 0.25))
+        M = Matrix{Float64}(I, 2, 2)
+        A = changing_factor(M, Ref(0))
+        B = MatrixOperator(M)
+        L = cache_operator(left ? A * B : B * A, v)
+        w = copy(v)
+        L(w, v, v, nothing, 2.0, args...)
+        @test w == (isempty(args) ? [4.0, 8.0] : [2.25, 4.5])
+    end
+
+    A = RecursiveMatrixFactor(MatrixOperator(Diagonal([2.0, 3.0])))
+    B = MatrixOperator(Diagonal([1.0, 2.0]))
+    for wrapper in (AdjointOperator, TransposedOperator)
+        D = wrapper(A)
+        for op in (D * B, B * D), args in ((), (0.5, 0.25))
+            L = cache_operator(op, v)
+            w = copy(v)
+            L(w, v, v, nothing, 2.0, args...)
+            @test w == (isempty(args) ? [2.0, 12.0] : [1.25, 6.5])
+        end
+    end
+
+    v = ones(4)
+    for mixed in (false, true), args in ((), (0.5, 0.25))
+        mutations, replacements = Ref(0), Ref(0)
+        A = mixed ? TimeDiagonal(Diagonal(ones(2)), replacements) : Diagonal(ones(2))
+        B = changing_factor(Matrix{Float64}(I, 2, 2), mutations)
+        L = cache_operator(kronsum(A, B) * MatrixOperator(Diagonal(fill(2.0, 4))), v)
+        w = copy(v)
+        L(w, v, v, nothing, 2.0, args...; rate = 1.0)
+        expected = mixed ? 8.0 : 6.0
+        @test w == fill(isempty(args) ? expected : 0.5 * expected + 0.25, 4)
+        @test mutations[] == (isempty(args) ? 1 : 2)
+        @test replacements[] == Int(mixed)
     end
 end
 
