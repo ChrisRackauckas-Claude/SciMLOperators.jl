@@ -565,23 +565,41 @@ function (L::ScaledOperator)(v::AbstractVecOrMat, u, p, t; kwargs...)
     end
 end
 
+@inline _call_operator!(L, w, v, u, p, t, args...; kwargs...) =
+    L(w, v, u, p, t, args...; kwargs...)
+
+# The fallback follows the callable order through wrappers that invoke child callables.
+@inline _apply_composed_fallback!(L, args...; kwargs...) =
+    _call_operator!(L, args...; kwargs...)
+
 # In-place: w is destination, v is action vector, u is update vector
 @inline function (L::ScaledOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t; kwargs...
     )
+    return _apply_scaled!(_call_operator!, L, w, v, u, p, t; kwargs...)
+end
+
+@inline function _apply_scaled!(apply!::F, L::ScaledOperator, w, v, u, p, t; kwargs...) where {F}
     update_coefficients!(L.λ, u, p, t; kwargs...)
     a = convert(Number, L.λ)
-    return L.L(w, v, u, p, t, a, false; kwargs...)
+    return apply!(L.L, w, v, u, p, t, a, false; kwargs...)
 end
 
 # In-place with scaling: w = α*(L*v) + β*w
 @inline function (L::ScaledOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t, α, β; kwargs...
     )
+    return _apply_scaled!(_call_operator!, L, w, v, u, p, t, α, β; kwargs...)
+end
+
+@inline function _apply_scaled!(apply!::F, L::ScaledOperator, w, v, u, p, t, α, β; kwargs...) where {F}
     update_coefficients!(L.λ, u, p, t; kwargs...)
     a = convert(Number, L.λ * α)
-    return L.L(w, v, u, p, t, a, β; kwargs...)
+    return apply!(L.L, w, v, u, p, t, a, β; kwargs...)
 end
+
+@inline _apply_composed_fallback!(L::ScaledOperator, args...; kwargs...) =
+    _apply_scaled!(_apply_composed_fallback!, L, args...; kwargs...)
 
 """
     AddedOperator(A, B, ...)
@@ -876,34 +894,42 @@ function (L::AddedOperator)(v::AbstractVecOrMat, u, p, t; kwargs...)
     return sum(op -> op(v, u, p, t; kwargs...), L.ops)
 end
 
+function _added_call_expr(L; scaled, fallback)
+    N = length(L.parameters[2].parameters)
+    op_call(op, args...) = fallback ?
+        :(_apply_composed_fallback!($op, w, v, u, p, t, $(args...); kwargs...)) :
+        :($op(w, v, u, p, t, $(args...); kwargs...))
+    first_args = scaled ? (:α, :β) : ()
+    first_call = op_call(:(L.ops[1]), first_args...)
+    α = scaled ? :α : true
+    calls = [op_call(:(L.ops[$i]), α, true) for i in 2:N]
+    return quote
+        $first_call
+        $(calls...)
+        w
+    end
+end
+
 # In-place: w is destination, v is action vector, u is update vector
 @generated function (L::AddedOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t; kwargs...
     )
-    # We don't need to update coefficients of L, as op(w, v, u, p, t) will do it for each op
-
-    ops_types = L.parameters[2].parameters
-    N = length(ops_types)
-    return quote
-        L.ops[1](w, v, u, p, t; kwargs...)
-        @nexprs $(N - 1) i -> L.ops[i + 1](w, v, u, p, t, true, true; kwargs...)
-        return w
-    end
+    return _added_call_expr(L; scaled = false, fallback = false)
 end
 
 # In-place with scaling: w = α*(L*v) + β*w
 @generated function (L::AddedOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t, α, β; kwargs...
     )
-    # We don't need to update coefficients of L, as op(w, v, u, p, t) will do it for each op
+    return _added_call_expr(L; scaled = true, fallback = false)
+end
 
-    ops_types = L.parameters[2].parameters
-    N = length(ops_types)
-    return quote
-        L.ops[1](w, v, u, p, t, α, β; kwargs...)
-        @nexprs $(N - 1) i -> L.ops[i + 1](w, v, u, p, t, α, true; kwargs...)
-        return w
-    end
+@generated function _apply_composed_fallback!(L::AddedOperator, w, v, u, p, t; kwargs...)
+    return _added_call_expr(L; scaled = false, fallback = true)
+end
+
+@generated function _apply_composed_fallback!(L::AddedOperator, w, v, u, p, t, α, β; kwargs...)
+    return _added_call_expr(L; scaled = true, fallback = true)
 end
 
 """
@@ -1286,9 +1312,24 @@ _has_separable_composed_update(L::Union{AddedOperator, ComposedOperator}) =
     all(_has_separable_composed_update, L.ops)
 
 # In-place: w is destination, v is action vector, u is update vector
-@generated function (L::ComposedOperator)(
+function (L::ComposedOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t; kwargs...
     )
+    if _has_separable_composed_update(L)
+        _update_cached_composition!(L, u, p, t; kwargs...)
+        return mul!(w, L, v)
+    end
+
+    return _apply_composed_fallback!(L, w, v, u, p, t; kwargs...)
+end
+
+function _update_cached_composition!(L::ComposedOperator, u, p, t; kwargs...)
+    update_coefficients!(L, u, p, t; kwargs...)
+    @assert iscached(L) "Cache needs to be set up for ComposedOperator. Call cache_operator(L, u) first."
+    return nothing
+end
+
+@generated function _apply_composed_fallback!(L::ComposedOperator, w, v, u, p, t; kwargs...)
     N = length(L.parameters[2].parameters)  # Number of operators
 
     # Generate the operator call expressions in reverse order
@@ -1299,24 +1340,16 @@ _has_separable_composed_update(L::Union{AddedOperator, ComposedOperator}) =
     exprs = []
     for i in N:-1:1
         if i == N
-            # Last operator: L.ops[N](L.cache[N-1], v, u, p, t; kwargs...)
-            push!(exprs, :(L.ops[$i](L.cache[$(N - 1)], v, u, p, t; kwargs...)))
+            push!(exprs, :(_apply_composed_fallback!(L.ops[$i], L.cache[$(N - 1)], v, u, p, t; kwargs...)))
         elseif i == 1
-            # First operator: L.ops[1](w, L.cache[1], u, p, t; kwargs...)
-            push!(exprs, :(L.ops[$i](w, L.cache[1], u, p, t; kwargs...)))
+            push!(exprs, :(_apply_composed_fallback!(L.ops[$i], w, L.cache[1], u, p, t; kwargs...)))
         else
-            # Middle operators: L.ops[i](L.cache[i-1], L.cache[i], u, p, t; kwargs...)
-            push!(exprs, :(L.ops[$i](L.cache[$(i - 1)], L.cache[$i], u, p, t; kwargs...)))
+            push!(exprs, :(_apply_composed_fallback!(L.ops[$i], L.cache[$(i - 1)], L.cache[$i], u, p, t; kwargs...)))
         end
     end
 
     return quote
-        update_coefficients!(L, u, p, t; kwargs...)
-        @assert iscached(L) "Cache needs to be set up for ComposedOperator. Call cache_operator(L, u) first."
-        if _has_separable_composed_update(L)
-            return mul!(w, L, v)
-        end
-
+        _update_cached_composition!(L, u, p, t; kwargs...)
         $(exprs...)
         w
     end
@@ -1326,16 +1359,20 @@ end
 function (L::ComposedOperator)(
         w::AbstractVecOrMat, v::AbstractVecOrMat, u, p, t, α, β; kwargs...
     )
-    update_coefficients!(L, u, p, t; kwargs...)
-    @assert iscached(L) "Cache needs to be set up for ComposedOperator. Call cache_operator(L, u) first."
     if _has_separable_composed_update(L)
+        _update_cached_composition!(L, u, p, t; kwargs...)
         return mul!(w, L, v, α, β)
     end
+    return _apply_composed_fallback!(L, w, v, u, p, t, α, β; kwargs...)
+end
+
+function _apply_composed_fallback!(L::ComposedOperator, w, v, u, p, t, α, β; kwargs...)
+    _update_cached_composition!(L, u, p, t; kwargs...)
 
     cache = L.cache[end]
     copy!(cache, w)
 
-    L(w, v, u, p, t; kwargs...)
+    _apply_composed_fallback!(L, w, v, u, p, t; kwargs...)
     lmul!(α, w)
     return axpy!(β, cache, w)
 end

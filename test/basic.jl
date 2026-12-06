@@ -847,6 +847,36 @@ LinearAlgebra.mul!(w::Adjoint, v::Adjoint, L::RecursiveMatrixFactor, args...) =
     end
 end
 
+@testset "ComposedOperator nested callable fallback" begin
+    v = [1.0, 2.0]
+    unit = MatrixOperator(Diagonal(ones(2)))
+    for (wrap, coefficient) in (
+                (identity, 6.0),
+                (op -> 2.0 * op, 12.0),
+                (op -> op + unit, 7.0),
+                (op -> unit + op, 7.0),
+            ), args in ((), (0.5, 0.25))
+        A_coeff = Diagonal(ones(2))
+        B_coeff = Diagonal(ones(2))
+        A = MatrixOperator(
+            A_coeff; update_func! = (M, u, p, t) -> (M.diag .= B_coeff.diag .+ 1)
+        )
+        B = MatrixOperator(B_coeff; update_func! = (M, u, p, t) -> fill!(M.diag, t))
+        function overwrite_shared!(w, v, u, p, t)
+            fill!(B_coeff.diag, 5.0)
+            return copyto!(w, v)
+        end
+        C = FunctionOperator(overwrite_shared!, v, v; u = v, isinplace = true, outofplace = false)
+        L = cache_operator(ComposedOperator(wrap(A * B), C), v)
+        w = copy(v)
+        L(w, v, v, nothing, 2.0, args...)
+        expected = isempty(args) ? coefficient : 0.5 * coefficient + 0.25
+        @test w == expected .* v
+        @test A_coeff.diag == [3.0, 3.0]
+        @test B_coeff.diag == [2.0, 2.0]
+    end
+end
+
 @testset "update_coefficients type stability" begin
     u = rand(N)
     p = nothing
